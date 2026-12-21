@@ -1,88 +1,121 @@
 package io.trino.plugin.teradata;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import io.trino.plugin.base.mapping.IdentifierMapping;
 import io.trino.plugin.jdbc.BaseJdbcClient;
 import io.trino.plugin.jdbc.BaseJdbcConfig;
+import io.trino.plugin.jdbc.ColumnMapping;
 import io.trino.plugin.jdbc.ConnectionFactory;
-import io.trino.plugin.jdbc.JdbcColumnHandle;
-import io.trino.plugin.jdbc.JdbcSplit;
-import io.trino.plugin.jdbc.JdbcTableHandle;
+import io.trino.plugin.jdbc.JdbcTypeHandle;
 import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.WriteMapping;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
-import io.trino.spi.StandardErrorCode;
-import io.trino.plugin.jdbc.JdbcErrorCode;
-import io.trino.plugin.jdbc.RemoteTableName;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
-import io.trino.spi.connector.SchemaNotFoundException;
-import io.trino.spi.connector.SchemaTableName;
-import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
-import io.trino.spi.type.TypeManager;
-
-import io.trino.plugin.base.mapping.IdentifierMapping;
-import io.trino.plugin.jdbc.JdbcTypeHandle;
-import io.trino.plugin.jdbc.ColumnMapping;
-
-import io.airlift.log.Logger;
-
-import jakarta.annotation.Nullable;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayList;
+import java.sql.Types;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
-import java.util.Collection;
 
-import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
-import static com.google.common.collect.Iterables.getOnlyElement;
-import java.sql.Types;
-import static io.trino.plugin.jdbc.StandardColumnMappings.*;
-import io.trino.spi.type.DecimalType;
+import static io.trino.plugin.jdbc.JdbcErrorCode.JDBC_ERROR;
+import static io.trino.plugin.jdbc.StandardColumnMappings.bigintColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.booleanColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.dateColumnMappingUsingLocalDate;
+import static io.trino.plugin.jdbc.StandardColumnMappings.decimalColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.defaultCharColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.defaultVarcharColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.doubleColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.integerColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.smallintColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.timeColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.timestampColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.tinyintColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.varbinaryColumnMapping;
+import static io.trino.plugin.jdbc.TypeHandlingJdbcSessionProperties.getUnsupportedTypeHandling;
+import static io.trino.plugin.jdbc.UnsupportedTypeHandling.CONVERT_TO_VARCHAR;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.TimeType.TIME_MICROS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 
+/**
+ * Read-only Teradata client. Table and column discovery is inherited from
+ * {@link BaseJdbcClient}, which also escapes LIKE wildcards ({@code _} and {@code %})
+ * in schema and table names before they reach the JDBC metadata calls.
+ */
 public class TeradataClient
         extends BaseJdbcClient {
-    private static final Logger log = Logger.get(TeradataClient.class);
-
-    private final ConnectionFactory connectionFactory;
+    // Same table types as before the switch to the base implementation.
+    private static final List<String> TABLE_TYPES = ImmutableList.of("TABLE", "VIEW", "SYNONYM");
 
     @Inject
     public TeradataClient(
             BaseJdbcConfig config,
             ConnectionFactory connectionFactory,
             QueryBuilder queryBuilder,
-            TypeManager typeManager,
             IdentifierMapping identifierMapping,
             RemoteQueryModifier remoteQueryModifier) {
         super("\"", connectionFactory, queryBuilder, config.getJdbcTypesMappedToVarchar(), identifierMapping,
                 remoteQueryModifier, false);
-        this.connectionFactory = connectionFactory;
     }
 
     @Override
-    public Optional<String> getTableComment(ResultSet resultSet) {
-        // Teradata might not return comments in standard JDBC way, leaving empty for
-        // now
-        return Optional.empty();
+    public Collection<String> listSchemas(Connection connection) {
+        // Teradata has no catalogs, so the no-argument metadata call is used instead of
+        // the base implementation's getSchemas(connection.getCatalog(), null).
+        try (ResultSet resultSet = connection.getMetaData().getSchemas()) {
+            ImmutableSet.Builder<String> schemaNames = ImmutableSet.builder();
+            while (resultSet.next()) {
+                String schemaName = resultSet.getString(1); // TABLE_SCHEM
+                if (schemaName != null && filterSchema(schemaName)) {
+                    schemaNames.add(schemaName);
+                }
+            }
+            return schemaNames.build();
+        } catch (SQLException e) {
+            throw new TrinoException(JDBC_ERROR, e);
+        }
     }
 
     @Override
-    public WriteMapping toWriteMapping(ConnectorSession session, Type type) {
-        throw new TrinoException(StandardErrorCode.NOT_SUPPORTED, "Write not supported");
+    public ResultSet getTables(Connection connection, Optional<String> remoteSchemaName,
+            Optional<String> remoteTableName)
+            throws SQLException {
+        // Teradata has no catalogs: pass null where the base implementation passes
+        // connection.getCatalog(). Names are escaped so that "_" matches literally.
+        DatabaseMetaData metadata = connection.getMetaData();
+        String escape = metadata.getSearchStringEscape();
+        return metadata.getTables(
+                null,
+                escapeObjectNameForMetadataQuery(remoteSchemaName, escape).orElse(null),
+                escapeObjectNameForMetadataQuery(remoteTableName, escape).orElse(null),
+                TABLE_TYPES.toArray(String[]::new));
+    }
+
+    @Override
+    protected Optional<List<String>> getTableTypes() {
+        return Optional.of(TABLE_TYPES);
     }
 
     @Override
     public Optional<ColumnMapping> toColumnMapping(ConnectorSession session, Connection connection,
             JdbcTypeHandle typeHandle) {
+        // Honors the jdbc-types-mapped-to-varchar catalog property
+        Optional<ColumnMapping> forcedMapping = getForcedMappingToVarchar(typeHandle);
+        if (forcedMapping.isPresent()) {
+            return forcedMapping;
+        }
+
         switch (typeHandle.jdbcType()) {
             case Types.BOOLEAN:
             case Types.BIT:
@@ -96,16 +129,19 @@ public class TeradataClient
             case Types.BIGINT:
                 return Optional.of(bigintColumnMapping());
             case Types.REAL:
-                return Optional.of(realColumnMapping());
+            case Types.FLOAT:
             case Types.DOUBLE:
+                // In Teradata REAL, FLOAT and DOUBLE PRECISION are all the same 8-byte type
                 return Optional.of(doubleColumnMapping());
             case Types.NUMERIC:
-            case Types.DECIMAL:
-                int precision = typeHandle.requiredDecimalDigits();
-                int scale = typeHandle.requiredDecimalDigits(); // Wait, precision is columnSize, scale is decimalDigits
-                return Optional.of(decimalColumnMapping(DecimalType.createDecimalType(
-                        typeHandle.requiredColumnSize(),
-                        typeHandle.requiredDecimalDigits())));
+            case Types.DECIMAL: {
+                Optional<DecimalType> decimalType = toDecimalType(typeHandle);
+                if (decimalType.isPresent()) {
+                    return Optional.of(decimalColumnMapping(decimalType.get()));
+                }
+                // precision Trino cannot represent: handled as an unsupported type below
+                break;
+            }
             case Types.CHAR:
             case Types.NCHAR:
                 return Optional.of(defaultCharColumnMapping(typeHandle.requiredColumnSize(), false));
@@ -114,174 +150,38 @@ public class TeradataClient
             case Types.LONGVARCHAR:
             case Types.LONGNVARCHAR:
                 return Optional.of(defaultVarcharColumnMapping(typeHandle.requiredColumnSize(), false));
+            case Types.BINARY:
+            case Types.VARBINARY:
+            case Types.LONGVARBINARY:
+                return Optional.of(varbinaryColumnMapping());
             case Types.DATE:
                 return Optional.of(dateColumnMappingUsingLocalDate());
             case Types.TIME:
                 return Optional.of(timeColumnMapping(TIME_MICROS));
             case Types.TIMESTAMP:
                 return Optional.of(timestampColumnMapping(TIMESTAMP_MICROS));
+            default:
+                break;
+        }
+
+        // Honors unsupported-type-handling=CONVERT_TO_VARCHAR; the default (IGNORE) hides the column
+        if (getUnsupportedTypeHandling(session) == CONVERT_TO_VARCHAR) {
+            return mapToUnboundedVarchar(typeHandle);
         }
         return Optional.empty();
     }
 
-    // Additional overrides for Teradata specific SQL syntax would go here
-    // e.g. dealing with LIMIT vs TOP, or data types.
-
-    @Override
-    public Collection<String> listSchemas(Connection connection) {
-        try {
-            ResultSet resultSet = connection.getMetaData().getSchemas();
-            ImmutableSet.Builder<String> schemaNames = ImmutableSet.builder();
-            while (resultSet.next()) {
-                String schemaName = resultSet.getString(1).toLowerCase();
-                log.info("Schemas list: " + schemaName);
-                schemaNames.add(schemaName);
-            }
-            return schemaNames.build();
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
+    private static Optional<DecimalType> toDecimalType(JdbcTypeHandle typeHandle) {
+        int precision = typeHandle.columnSize().orElse(0);
+        int scale = typeHandle.decimalDigits().orElse(0);
+        if (precision < 1 || precision > MAX_PRECISION || scale < 0 || scale > precision) {
+            return Optional.empty();
         }
-    }
-
-    protected ResultSet getTables(Connection connection, String schemaName,
-            String tableName) throws SQLException {
-        // We filter just VIEW, TABLE and SYNONYM. For more table types:
-        // connection.getMetaData().getTableTypes()
-        return connection.getMetaData().getTables(null, schemaName, tableName,
-                new String[] { "VIEW", "TABLE", "SYNONYM" });
+        return Optional.of(createDecimalType(precision, scale));
     }
 
     @Override
-    public Optional<JdbcTableHandle> getTableHandle(ConnectorSession session, SchemaTableName schemaTableName) {
-        try (Connection connection = connectionFactory.openConnection(session)) {
-            DatabaseMetaData metadata = connection.getMetaData();
-            String jdbcSchemaName = schemaTableName.getSchemaName();
-            String jdbcTableName = schemaTableName.getTableName();
-            if (metadata.storesUpperCaseIdentifiers()) {
-                jdbcSchemaName = jdbcSchemaName.toUpperCase();
-                jdbcTableName = jdbcTableName.toUpperCase();
-            }
-            try (ResultSet resultSet = getTables(connection, jdbcSchemaName, jdbcTableName)) {
-                List<JdbcTableHandle> tableHandles = new ArrayList<>();
-                while (resultSet.next()) {
-                    tableHandles.add(
-                            new JdbcTableHandle(
-                                    schemaTableName,
-                                    new RemoteTableName(
-                                            Optional.ofNullable(resultSet.getString("TABLE_CAT")),
-                                            Optional.ofNullable(resultSet.getString("TABLE_SCHEM")),
-                                            resultSet.getString("TABLE_NAME")),
-                                    Optional.empty()));
-                }
-                if (tableHandles.isEmpty()) {
-                    return Optional.empty();
-                }
-                if (tableHandles.size() > 1) {
-                    throw new TrinoException(StandardErrorCode.NOT_SUPPORTED,
-                            "Multiple tables matched: " + schemaTableName);
-                }
-                return Optional.of(getOnlyElement(tableHandles));
-            }
-        } catch (SQLException e) {
-            throw new TrinoException(JdbcErrorCode.JDBC_ERROR, e);
-        }
-    }
-
-    @Override
-    public List<JdbcColumnHandle> getColumns(ConnectorSession session, SchemaTableName schemaTableName,
-            RemoteTableName remoteTableName) {
-        try (Connection connection = connectionFactory.openConnection(session)) {
-            // we are not able to manage synonims from Teradata
-            DatabaseMetaData metadata = connection.getMetaData();
-
-            String jdbcSchemaName = remoteTableName.getSchemaName().orElse(null);
-            String jdbcTableName = remoteTableName.getTableName();
-
-            try (ResultSet resultSet = metadata.getColumns(null, jdbcSchemaName, jdbcTableName, null)) {
-                List<JdbcColumnHandle> columns = new ArrayList<>();
-                boolean found = false;
-                while (resultSet.next()) {
-                    found = true;
-                    JdbcTypeHandle typeHandle = new JdbcTypeHandle(
-                            resultSet.getInt("DATA_TYPE"),
-                            Optional.ofNullable(resultSet.getString("TYPE_NAME")),
-                            Optional.of(resultSet.getInt("COLUMN_SIZE")),
-                            Optional.of(resultSet.getInt("DECIMAL_DIGITS")),
-                            Optional.empty(),
-                            Optional.empty());
-                    Type columnType = toColumnMapping(session, connection, typeHandle)
-                            .map(ColumnMapping::getType)
-                            .orElse(null);
-                    // skip unsupported column types
-                    if (columnType != null) {
-                        String columnName = resultSet.getString("COLUMN_NAME");
-                        columns.add(new JdbcColumnHandle(columnName, typeHandle, columnType));
-                    }
-                }
-                if (!found) {
-                    throw new TableNotFoundException(schemaTableName);
-                }
-                if (columns.isEmpty()) {
-                    throw new TrinoException(StandardErrorCode.NOT_SUPPORTED,
-                            String.format("Table has no supported column types: %s", schemaTableName));
-                }
-                return ImmutableList.copyOf(columns);
-            }
-        } catch (SQLException e) {
-            throw new TrinoException(JdbcErrorCode.JDBC_ERROR, e);
-        }
-    }
-
-    public List<SchemaTableName> getTableNames(ConnectorSession session, Optional<String> schema) {
-        try (Connection connection = connectionFactory.openConnection(session)) {
-            DatabaseMetaData metadata = connection.getMetaData();
-            String schemaName = schema.orElse(null);
-            if (metadata.storesUpperCaseIdentifiers() && (schemaName != null)) {
-                schemaName = schemaName.toUpperCase();
-            }
-            try (ResultSet resultSet = getTables(connection, schemaName, null)) {
-                ImmutableList.Builder<SchemaTableName> list = ImmutableList.builder();
-                while (resultSet.next()) {
-                    list.add(getSchemaTableName(resultSet));
-                }
-                return list.build();
-            }
-        } catch (SQLException e) {
-            throw new TrinoException(JdbcErrorCode.JDBC_ERROR, e);
-        }
-    }
-
-    protected SchemaTableName getSchemaTableName(ResultSet resultSet)
-            throws SQLException {
-        String tableSchema = resultSet.getString("TABLE_SCHEM");
-        String tableName = resultSet.getString("TABLE_NAME");
-        if (tableSchema != null) {
-            tableSchema = tableSchema.toLowerCase();
-        }
-        if (tableName != null) {
-            tableName = tableName.toLowerCase();
-        }
-        return new SchemaTableName(tableSchema, tableName);
-    }
-
-    @Override
-    public PreparedStatement buildSql(ConnectorSession session, Connection connection, JdbcSplit split,
-            JdbcTableHandle table, List<JdbcColumnHandle> columnHandles)
-            throws SQLException {
-        log.info("We are debugging how sql is built!");// TODO delete
-        log.info(String.format("[split]: %s", split));
-        return super.buildSql(session, connection, split, table, columnHandles);
-    }
-
-    @Override
-    protected void execute(ConnectorSession session, Connection connection, String query) throws SQLException {
-        // TODO analyze sql query and eventually translate into Teradata dialect
-        log.info(String.format("We just received the following query for execution: %s", query));
-        super.execute(session, connection, rewriteQuery(query));
-    }
-
-    @VisibleForTesting
-    protected String rewriteQuery(String query) {
-        return query;
+    public WriteMapping toWriteMapping(ConnectorSession session, Type type) {
+        throw new TrinoException(NOT_SUPPORTED, "This connector is read-only: writing to Teradata is not supported");
     }
 }
