@@ -7,7 +7,7 @@ This project is a Trino plugin for connecting to and querying Teradata databases
 *   Java JDK 25
 *   Apache Maven 3.5.0 or higher
 *   A running Trino 479 environment
-*   Teradata JDBC Driver (must be installed manually due to licensing)
+*   Teradata JDBC Driver (downloaded automatically from Maven Central during the build)
 
 ## Build
 
@@ -52,6 +52,38 @@ Replace `your-teradata-host`, `your_db`, `your_username`, and `your_password` wi
 
 After completing the setup and restarting Trino, you can query the Teradata database through the `teradata` catalog.
 
+The standard Trino JDBC catalog properties are also available, for example `credential-provider.type` (to keep the password out of the catalog file), `jdbc-types-mapped-to-varchar` and `unsupported-type-handling`.
+
+## Capabilities and limitations
+
+*   The connector is **read-only**: `INSERT`, `UPDATE`, `DELETE` and `CREATE TABLE` are not supported.
+*   `LIMIT` is not pushed down to Teradata; it is applied by Trino.
+
+### Type mapping
+
+| Teradata (JDBC type) | Trino |
+| --- | --- |
+| `BYTEINT` | `TINYINT` |
+| `SMALLINT` / `INTEGER` / `BIGINT` | `SMALLINT` / `INTEGER` / `BIGINT` |
+| `FLOAT` / `REAL` / `DOUBLE PRECISION` | `DOUBLE` |
+| `DECIMAL(p, s)` / `NUMERIC(p, s)` with `p` up to 38 | `DECIMAL(p, s)` |
+| `CHAR(n)` | `CHAR(n)` |
+| `VARCHAR(n)` / `LONG VARCHAR` | `VARCHAR(n)` |
+| `BYTE` / `VARBYTE` | `VARBINARY` |
+| `DATE` | `DATE` |
+| `TIME` | `TIME(6)` |
+| `TIMESTAMP` | `TIMESTAMP(6)` |
+
+Columns of any other type (for example `BLOB`, `CLOB`, `TIME WITH TIME ZONE`, `TIMESTAMP WITH TIME ZONE`, `INTERVAL`, `PERIOD`, `JSON`) are hidden by default. Set `unsupported-type-handling=CONVERT_TO_VARCHAR` in the catalog file to read them as `VARCHAR` instead.
+
+## Tests
+
+```sh
+mvn test
+```
+
+The unit tests do not need a Teradata database.
+
 ---
 
 # Trino Teradata 連接器 (中文)
@@ -63,7 +95,7 @@ After completing the setup and restarting Trino, you can query the Teradata data
 *   Java JDK 25
 *   Apache Maven 3.5.0 或更高版本
 *   可運作的 Trino 479 環境
-*   Teradata JDBC 驅動程式（由於授權限制，需要手動安裝）
+*   Teradata JDBC 驅動程式（建置時會自動從 Maven Central 下載）
 
 ## 建置
 
@@ -107,3 +139,35 @@ connection-password=your_password
 請將 `your-teradata-host`、`your_db`、`your_username` 和 `your_password` 替換為您實際的 Teradata 資料庫連線資訊。
 
 完成設定並重啟 Trino 後，您就可以透過 `teradata` catalog 來查詢 Teradata 資料庫了。
+
+Trino JDBC 連接器的標準設定也都可以使用，例如 `credential-provider.type`（讓密碼不必寫在 catalog 檔案中）、`jdbc-types-mapped-to-varchar` 與 `unsupported-type-handling`。
+
+## 功能與限制
+
+*   此連接器為**唯讀**：不支援 `INSERT`、`UPDATE`、`DELETE` 與 `CREATE TABLE`。
+*   `LIMIT` 不會下推到 Teradata，由 Trino 端處理。
+
+### 型別對應
+
+| Teradata（JDBC 型別） | Trino |
+| --- | --- |
+| `BYTEINT` | `TINYINT` |
+| `SMALLINT` / `INTEGER` / `BIGINT` | `SMALLINT` / `INTEGER` / `BIGINT` |
+| `FLOAT` / `REAL` / `DOUBLE PRECISION` | `DOUBLE` |
+| `DECIMAL(p, s)` / `NUMERIC(p, s)`，`p` 最大 38 | `DECIMAL(p, s)` |
+| `CHAR(n)` | `CHAR(n)` |
+| `VARCHAR(n)` / `LONG VARCHAR` | `VARCHAR(n)` |
+| `BYTE` / `VARBYTE` | `VARBINARY` |
+| `DATE` | `DATE` |
+| `TIME` | `TIME(6)` |
+| `TIMESTAMP` | `TIMESTAMP(6)` |
+
+其他型別的欄位（例如 `BLOB`、`CLOB`、`TIME WITH TIME ZONE`、`TIMESTAMP WITH TIME ZONE`、`INTERVAL`、`PERIOD`、`JSON`）預設會被隱藏。在 catalog 檔案加上 `unsupported-type-handling=CONVERT_TO_VARCHAR`，即可改以 `VARCHAR` 讀取。
+
+## 測試
+
+```sh
+mvn test
+```
+
+單元測試不需要 Teradata 資料庫。
